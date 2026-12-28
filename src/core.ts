@@ -576,8 +576,13 @@ function patchStateValue(
         newValue = freeze(typeof newObj.length === "number" ? assign([], newObj) : newObj);
       }
       // If no changes, keep the current value
-    } else if (current === next) {
-      // No changes
+    } else if (
+      current === next ||
+      (Number.isNaN(current) && Number.isNaN(next)) ||
+      (next === null && current === undefined && !isAtomic(stack[stack.length - 2]?.[0]))
+    ) {
+      // No changes. This includes deleting a key that an existing object doesn't have. If there is no object there yet,
+      // the deletion does count, so that a patch with only deletions still creates it.
     } else if (isAtomic(next)) {
       // New value can be replaced directly, no need to merge
       newValue = next;
@@ -1109,5 +1114,91 @@ if (import.meta.vitest) {
   test("import index", async () => {
     const module = await import("./index.js");
     expect(module.createStore).toBeTypeOf("function");
+  });
+
+  test("deleting an absent key is not a change", () => {
+    const store = createStore<{ a: { b: number; c?: number } }>({ a: { b: 1 } });
+    const root = vi.fn();
+    const leaf = vi.fn();
+    const all = vi.fn();
+    listen(store, "", root);
+    listen(store, "a.c", leaf);
+    listenAll(store, all);
+    const before = peek(store, "a");
+    patch(store, { a: { c: null } });
+    update(store, ["a.c", null]);
+    expect(peek(store, "a")).toBe(before);
+    expect(root).not.toHaveBeenCalled();
+    expect(leaf).not.toHaveBeenCalled();
+    // Called for every batch, with what changed
+    expect(all.mock.calls.flat(2)).toStrictEqual([]);
+  });
+
+  test("deleting a present key is a change, once", () => {
+    const store = createStore<{ a: { b: number; c?: number } }>({ a: { b: 1, c: 2 } });
+    const leaf = vi.fn();
+    listen(store, "a.c", leaf);
+    patch(store, { a: { c: null } });
+    patch(store, { a: { c: null } });
+    expect(peek(store, "a")).toStrictEqual({ b: 1 });
+    expect(leaf).toHaveBeenCalledTimes(1);
+  });
+
+  test("deleting an absent key doesn't hide the other changes", () => {
+    const store = createStore<{ a: { b: number; c?: number }; d: { e: number } }>({
+      a: { b: 1 },
+      d: { e: 1 },
+    });
+    const sibling = peek(store, "d");
+    patch(store, { a: { b: 2, c: null }, d: { e: 1 } });
+    expect(peek(store, "")).toStrictEqual({ a: { b: 2 }, d: { e: 1 } });
+    expect(peek(store, "d")).toBe(sibling);
+  });
+
+  test("a patch with only deletions creates an object that isn't there, once", () => {
+    const store = createStore<{ a?: { b?: { c?: number } } }>({});
+    const root = vi.fn();
+    listen(store, "", root);
+    patch(store, { a: { b: { c: null } } });
+    expect(peek(store, "")).toStrictEqual({ a: { b: {} } });
+    patch(store, { a: { b: { c: null } } });
+    expect(root).toHaveBeenCalledTimes(1);
+  });
+
+  test("clearing an empty array item is not a change", () => {
+    const store = createStore<{ a: (number | null)[] }>({ a: [1, 2] });
+    patch(store, { a: [null, 2] });
+    const before = peek(store, "a");
+    patch(store, { a: [null, 2] });
+    expect(peek(store, "a")).toBe(before);
+    expect(before).toHaveLength(2);
+  });
+
+  test("NaN over NaN is not a change", () => {
+    const store = createStore({ a: { b: Number.NaN } });
+    const root = vi.fn();
+    listen(store, "", root);
+    const before = peek(store, "a");
+    patch(store, { a: { b: Number.NaN } });
+    expect(peek(store, "a")).toBe(before);
+    expect(root).not.toHaveBeenCalled();
+    patch(store, { a: { b: 1 } });
+    patch(store, { a: { b: Number.NaN } });
+    expect(root).toHaveBeenCalledTimes(2);
+  });
+
+  test("a listener that writes the same values to its own store settles", () => {
+    const store = createStore<{ a: number; out?: { b?: number; c: number } }>({ a: 1 });
+    let runs = 0;
+    listen(store, "", () => {
+      runs++;
+      if (runs > 10) {
+        throw new Error("doesn't settle");
+      }
+      patch(store, { out: { b: null, c: Number.NaN } });
+    });
+    patch(store, { a: 2 });
+    // The change itself, and what the first run wrote
+    expect(runs).toBe(2);
   });
 }
